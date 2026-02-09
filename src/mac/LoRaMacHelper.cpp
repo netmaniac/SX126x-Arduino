@@ -22,6 +22,7 @@
 #include "LoRaMacHelper.h"
 #include "region/RegionCommon.h"
 #include "system/utilities.h"
+#include <stddef.h>
 
 #include "mac/LoRaMacTest.h"
 #include "mac/LoRaMac.h"
@@ -103,6 +104,42 @@ static lmh_compliance_test_t m_compliance_test; /**< LoRaWAN compliance tests da
 
 static bool m_adr_enable_init;
 static TimerEvent_t ComplianceTestTxNextPacketTimer;
+
+static const uint32_t LMH_SESSION_MAGIC = 0x53484D4C; // "LMHS"
+static const uint16_t LMH_SESSION_VERSION = 1;
+
+static uint32_t lmh_crc32(const uint8_t *data, size_t len)
+{
+	uint32_t crc = 0xFFFFFFFF;
+	for (size_t i = 0; i < len; i++)
+	{
+		crc ^= data[i];
+		for (uint8_t bit = 0; bit < 8; bit++)
+		{
+			uint32_t mask = -(crc & 1u);
+			crc = (crc >> 1) ^ (0xEDB88320u & mask);
+		}
+	}
+	return ~crc;
+}
+
+static uint8_t lmh_channels_mask_words(void)
+{
+	GetPhyParams_t getPhy;
+	getPhy.Attribute = PHY_MAX_NB_CHANNELS;
+	getPhy.Datarate = 0;
+	getPhy.UplinkDwellTime = 0;
+	getPhy.DownlinkDwellTime = 0;
+
+	PhyParam_t phyParam = RegionGetPhyParam(region, &getPhy);
+	uint32_t max_channels = phyParam.Value;
+	uint8_t words = (uint8_t)((max_channels + 15) / 16);
+	if (words > 6)
+	{
+		words = 6;
+	}
+	return words;
+}
 
 void lmh_setDevEui(uint8_t userDevEui[])
 {
@@ -1151,6 +1188,311 @@ void lmh_class_get(DeviceClass_t *currentClass)
 uint32_t lmh_getDevAddr(void)
 {
 	return LoRaMacGetOTAADevId();
+}
+
+lmh_error_status lmh_session_get(lmh_session_t *out)
+{
+	if (out == NULL)
+	{
+		return LMH_ERROR;
+	}
+
+	MibRequestConfirm_t req;
+
+	req.Type = MIB_NETWORK_JOINED;
+	if (LoRaMacMibGetRequestConfirm(&req) != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+	if (req.Param.IsNetworkJoined != JOIN_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	memset(out, 0, sizeof(*out));
+	out->magic = LMH_SESSION_MAGIC;
+	out->version = LMH_SESSION_VERSION;
+	out->region = (uint8_t)region;
+
+	req.Type = MIB_DEVICE_CLASS;
+	if (LoRaMacMibGetRequestConfirm(&req) == LORAMAC_STATUS_OK)
+	{
+		out->device_class = (uint8_t)req.Param.Class;
+	}
+
+	req.Type = MIB_PUBLIC_NETWORK;
+	if (LoRaMacMibGetRequestConfirm(&req) == LORAMAC_STATUS_OK)
+	{
+		out->public_network = req.Param.EnablePublicNetwork ? 1 : 0;
+	}
+
+	req.Type = MIB_ADR;
+	if (LoRaMacMibGetRequestConfirm(&req) == LORAMAC_STATUS_OK)
+	{
+		out->adr_enabled = req.Param.AdrEnable ? 1 : 0;
+	}
+
+	req.Type = MIB_NET_ID;
+	if (LoRaMacMibGetRequestConfirm(&req) == LORAMAC_STATUS_OK)
+	{
+		out->net_id = req.Param.NetID;
+	}
+
+	req.Type = MIB_DEV_ADDR;
+	if (LoRaMacMibGetRequestConfirm(&req) == LORAMAC_STATUS_OK)
+	{
+		out->dev_addr = req.Param.DevAddr;
+	}
+
+	req.Type = MIB_NWK_SKEY;
+	if (LoRaMacMibGetRequestConfirm(&req) == LORAMAC_STATUS_OK)
+	{
+		memcpy(out->nwk_skey, req.Param.NwkSKey, sizeof(out->nwk_skey));
+	}
+
+	req.Type = MIB_APP_SKEY;
+	if (LoRaMacMibGetRequestConfirm(&req) == LORAMAC_STATUS_OK)
+	{
+		memcpy(out->app_skey, req.Param.AppSKey, sizeof(out->app_skey));
+	}
+
+	req.Type = MIB_UPLINK_COUNTER;
+	if (LoRaMacMibGetRequestConfirm(&req) == LORAMAC_STATUS_OK)
+	{
+		out->fcnt_up = req.Param.UpLinkCounter;
+	}
+
+	req.Type = MIB_DOWNLINK_COUNTER;
+	if (LoRaMacMibGetRequestConfirm(&req) == LORAMAC_STATUS_OK)
+	{
+		out->fcnt_down = req.Param.DownLinkCounter;
+	}
+
+	req.Type = MIB_CHANNELS_DATARATE;
+	if (LoRaMacMibGetRequestConfirm(&req) == LORAMAC_STATUS_OK)
+	{
+		out->data_rate = req.Param.ChannelsDatarate;
+	}
+
+	req.Type = MIB_CHANNELS_TX_POWER;
+	if (LoRaMacMibGetRequestConfirm(&req) == LORAMAC_STATUS_OK)
+	{
+		out->tx_power = req.Param.ChannelsTxPower;
+	}
+
+	req.Type = MIB_CHANNELS_NB_REP;
+	if (LoRaMacMibGetRequestConfirm(&req) == LORAMAC_STATUS_OK)
+	{
+		out->nb_rep = req.Param.ChannelNbRep;
+	}
+
+	req.Type = MIB_CHANNELS_MASK;
+	if (LoRaMacMibGetRequestConfirm(&req) == LORAMAC_STATUS_OK)
+	{
+		uint8_t words = lmh_channels_mask_words();
+		memset(out->channels_mask, 0, sizeof(out->channels_mask));
+		if ((words > 0) && (req.Param.ChannelsMask != NULL))
+		{
+			memcpy(out->channels_mask, req.Param.ChannelsMask, words * sizeof(uint16_t));
+		}
+	}
+
+	req.Type = MIB_CHANNELS_DEFAULT_MASK;
+	if (LoRaMacMibGetRequestConfirm(&req) == LORAMAC_STATUS_OK)
+	{
+		uint8_t words = lmh_channels_mask_words();
+		memset(out->channels_default_mask, 0, sizeof(out->channels_default_mask));
+		if ((words > 0) && (req.Param.ChannelsDefaultMask != NULL))
+		{
+			memcpy(out->channels_default_mask, req.Param.ChannelsDefaultMask, words * sizeof(uint16_t));
+		}
+	}
+
+	req.Type = MIB_RX2_CHANNEL;
+	if (LoRaMacMibGetRequestConfirm(&req) == LORAMAC_STATUS_OK)
+	{
+		out->rx2 = req.Param.Rx2Channel;
+	}
+
+	req.Type = MIB_RX2_DEFAULT_CHANNEL;
+	if (LoRaMacMibGetRequestConfirm(&req) == LORAMAC_STATUS_OK)
+	{
+		out->rx2_default = req.Param.Rx2DefaultChannel;
+	}
+
+	out->crc32 = lmh_crc32((const uint8_t *)out, offsetof(lmh_session_t, crc32));
+	return LMH_SUCCESS;
+}
+
+lmh_error_status lmh_session_apply(const lmh_session_t *in)
+{
+	if (!lmh_session_is_valid(in))
+	{
+		return LMH_ERROR;
+	}
+	if (in->region != (uint8_t)region)
+	{
+		return LMH_ERROR;
+	}
+
+	MibRequestConfirm_t req;
+	LoRaMacStatus_t status;
+
+	req.Type = MIB_NWK_SKEY;
+	req.Param.NwkSKey = (uint8_t *)in->nwk_skey;
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	req.Type = MIB_APP_SKEY;
+	req.Param.AppSKey = (uint8_t *)in->app_skey;
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	req.Type = MIB_NET_ID;
+	req.Param.NetID = in->net_id;
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	req.Type = MIB_DEV_ADDR;
+	req.Param.DevAddr = in->dev_addr;
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	req.Type = MIB_PUBLIC_NETWORK;
+	req.Param.EnablePublicNetwork = (in->public_network != 0);
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	req.Type = MIB_ADR;
+	req.Param.AdrEnable = (in->adr_enabled != 0);
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	req.Type = MIB_CHANNELS_MASK;
+	req.Param.ChannelsMask = (uint16_t *)in->channels_mask;
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	req.Type = MIB_CHANNELS_DEFAULT_MASK;
+	req.Param.ChannelsMask = (uint16_t *)in->channels_default_mask;
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	req.Type = MIB_RX2_CHANNEL;
+	req.Param.Rx2Channel = in->rx2;
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	req.Type = MIB_RX2_DEFAULT_CHANNEL;
+	req.Param.Rx2DefaultChannel = in->rx2_default;
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	req.Type = MIB_CHANNELS_DATARATE;
+	req.Param.ChannelsDatarate = in->data_rate;
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	req.Type = MIB_CHANNELS_TX_POWER;
+	req.Param.ChannelsTxPower = in->tx_power;
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	req.Type = MIB_CHANNELS_NB_REP;
+	req.Param.ChannelNbRep = in->nb_rep;
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	req.Type = MIB_UPLINK_COUNTER;
+	req.Param.UpLinkCounter = in->fcnt_up;
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	req.Type = MIB_DOWNLINK_COUNTER;
+	req.Param.DownLinkCounter = in->fcnt_down;
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	req.Type = MIB_NETWORK_JOINED;
+	req.Param.IsNetworkJoined = JOIN_OK;
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	req.Type = MIB_DEVICE_CLASS;
+	req.Param.Class = (DeviceClass_t)in->device_class;
+	status = LoRaMacMibSetRequestConfirm(&req);
+	if (status != LORAMAC_STATUS_OK)
+	{
+		return LMH_ERROR;
+	}
+
+	return LMH_SUCCESS;
+}
+
+bool lmh_session_is_valid(const lmh_session_t *in)
+{
+	if (in == NULL)
+	{
+		return false;
+	}
+	if (in->magic != LMH_SESSION_MAGIC)
+	{
+		return false;
+	}
+	if (in->version != LMH_SESSION_VERSION)
+	{
+		return false;
+	}
+	uint32_t crc = lmh_crc32((const uint8_t *)in, offsetof(lmh_session_t, crc32));
+	return (crc == in->crc32);
 }
 
 void lmh_getNwSkey(uint8_t *key)

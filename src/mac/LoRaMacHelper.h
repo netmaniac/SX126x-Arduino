@@ -80,6 +80,39 @@ typedef struct
 	uint8_t snr;
 } lmh_app_data_t;
 
+/**@brief LoRaWAN session snapshot (for flash persistence)
+ */
+typedef struct
+{
+	uint32_t magic;	  /**< Magic marker to validate stored session */
+	uint16_t version; /**< Session structure version */
+	uint8_t region;	  /**< LoRaMacRegion_t */
+	uint8_t device_class;
+	uint8_t public_network;
+	uint8_t adr_enabled;
+
+	uint32_t net_id;
+	uint32_t dev_addr;
+
+	uint8_t nwk_skey[16];
+	uint8_t app_skey[16];
+
+	uint32_t fcnt_up;
+	uint32_t fcnt_down;
+
+	int8_t tx_power;
+	int8_t data_rate;
+	uint8_t nb_rep;
+
+	uint16_t channels_mask[6];
+	uint16_t channels_default_mask[6];
+
+	Rx2ChannelParams_t rx2;
+	Rx2ChannelParams_t rx2_default;
+
+	uint32_t crc32;
+} lmh_session_t;
+
 /**@brief LoRaMac Helper Callbacks
  */
 typedef struct lmh_callback_s
@@ -192,6 +225,27 @@ lmh_join_status lmh_join_status_get(void);
  * @retval returns Device Address
  */
 uint32_t lmh_getDevAddr(void);
+
+/**@brief Get current LoRaWAN session parameters
+ *
+ * @param out pointer to session structure to fill
+ * @retval error status
+ */
+lmh_error_status lmh_session_get(lmh_session_t *out);
+
+/**@brief Apply previously saved LoRaWAN session parameters
+ *
+ * @param in pointer to session structure to apply
+ * @retval error status
+ */
+lmh_error_status lmh_session_apply(const lmh_session_t *in);
+
+/**@brief Validate session structure integrity
+ *
+ * @param in pointer to session structure
+ * @retval true if structure is valid
+ */
+bool lmh_session_is_valid(const lmh_session_t *in);
 
 /**@brief change Lora Class
  *

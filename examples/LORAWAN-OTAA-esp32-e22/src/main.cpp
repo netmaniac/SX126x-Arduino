@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <LoRaWan-Arduino.h>
 #include <SPI.h>
+#include <Preferences.h>
 
 // LoRaWan setup definitions
 #define SCHED_MAX_EVENT_DATA_SIZE APP_TIMER_SCHED_EVENT_DATA_SIZE // Maximum size of scheduler events
@@ -49,6 +50,10 @@ static void lorawan_confirm_tx_finished(bool result);
 /** LoRaWAN Function to send a package */
 static void send_lora_frame(void);
 static uint32_t timers_init(void);
+static void start_lorawan_application(void);
+static bool load_lorawan_session(lmh_session_t *out);
+static bool save_lorawan_session(const lmh_session_t *in);
+static void persist_lorawan_session(void);
 
 // APP_TIMER_DEF(lora_tx_timer_id);	 // LoRa tranfer timer instance.
 TimerEvent_t appTimer;	 // LoRa tranfer timer instance.
@@ -65,6 +70,9 @@ static lmh_callback_t lora_callbacks = {BoardGetBatteryLevel, BoardGetUniqueId, 
 										lorawan_confirm_class_handler, lorawan_join_fail_handler,
 										lorawan_unconfirm_tx_finished, lorawan_confirm_tx_finished};
 
+static Preferences lmhPrefs;
+static const char kPrefNs[] = "lorawan";
+static const char kPrefKey[] = "session";
 
 // Check if the board has an LED port defined
 #define LED_ON HIGH
@@ -143,8 +151,23 @@ void setup()
 
 	lmh_setSubBandChannels(2);
 
-	// Start Join procedure
-	lmh_join();
+	// Restore session (if available), otherwise start join
+	lmh_session_t session;
+	bool restored = false;
+	if (load_lorawan_session(&session) && lmh_session_is_valid(&session))
+	{
+		if (lmh_session_apply(&session) == LMH_SUCCESS)
+		{
+			Serial.println("LoRaWAN session restored from flash");
+			restored = true;
+			start_lorawan_application();
+		}
+	}
+	if (!restored)
+	{
+		// Start Join procedure
+		lmh_join();
+	}
 }
 
 void loop()
@@ -169,13 +192,8 @@ static void lorawan_has_joined_handler(void)
 	Serial.println("OVER_THE_AIR_ACTIVATION != 0");
 
 #endif
-	lmh_class_request(CLASS_A);
-
-	TimerSetValue(&appTimer, LORAWAN_APP_TX_DUTYCYCLE);
-	TimerStart(&appTimer);
-	// app_timer_start(lora_tx_timer_id, APP_TIMER_TICKS(LORAWAN_APP_TX_DUTYCYCLE), NULL);
-	Serial.println("Sending frame");
-	send_lora_frame();
+	persist_lorawan_session();
+	start_lorawan_application();
 }
 
 /**@brief Function for handling LoRaWan received data from Gateway
@@ -226,6 +244,8 @@ static void lorawan_rx_handler(lmh_app_data_t *app_data)
 	default:
 		break;
 	}
+
+	persist_lorawan_session();
 }
 
 /**@brief Function to confirm LORaWan class switch.
@@ -249,6 +269,7 @@ static void lorawan_confirm_class_handler(DeviceClass_t Class)
 static void lorawan_unconfirm_tx_finished(void)
 {
 	Serial.println("Uncomfirmed TX finished");
+	persist_lorawan_session();
 }
 
 /**
@@ -258,6 +279,7 @@ static void lorawan_unconfirm_tx_finished(void)
 static void lorawan_confirm_tx_finished(bool result)
 {
 	Serial.printf("Comfirmed TX finished with result %s", result ? "ACK" : "NAK");
+	persist_lorawan_session();
 }
 
 /**@brief Function for sending a LoRa package.
@@ -339,4 +361,65 @@ static uint32_t timers_init(void)
 	appTimer.timerNum = 3;
 	TimerInit(&appTimer, tx_lora_periodic_handler);
 	return 0;
+}
+
+static void start_lorawan_application(void)
+{
+	lmh_class_request(CLASS_A);
+
+	TimerSetValue(&appTimer, LORAWAN_APP_TX_DUTYCYCLE);
+	TimerStart(&appTimer);
+	Serial.println("Sending frame");
+	send_lora_frame();
+}
+
+static bool load_lorawan_session(lmh_session_t *out)
+{
+	if (out == NULL)
+	{
+		return false;
+	}
+
+	if (!lmhPrefs.begin(kPrefNs, true))
+	{
+		return false;
+	}
+
+	size_t len = lmhPrefs.getBytesLength(kPrefKey);
+	if (len != sizeof(lmh_session_t))
+	{
+		lmhPrefs.end();
+		return false;
+	}
+
+	size_t read = lmhPrefs.getBytes(kPrefKey, out, sizeof(lmh_session_t));
+	lmhPrefs.end();
+	return (read == sizeof(lmh_session_t));
+}
+
+static bool save_lorawan_session(const lmh_session_t *in)
+{
+	if (in == NULL)
+	{
+		return false;
+	}
+
+	if (!lmhPrefs.begin(kPrefNs, false))
+	{
+		return false;
+	}
+
+	size_t written = lmhPrefs.putBytes(kPrefKey, in, sizeof(lmh_session_t));
+	lmhPrefs.end();
+	return (written == sizeof(lmh_session_t));
+}
+
+static void persist_lorawan_session(void)
+{
+	lmh_session_t session;
+	if (lmh_session_get(&session) != LMH_SUCCESS)
+	{
+		return;
+	}
+	save_lorawan_session(&session);
 }
